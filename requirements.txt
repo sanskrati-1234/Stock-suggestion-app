@@ -1,0 +1,7 @@
+streamlit==1.69.0
+pandas==3.1.2
+numpy==2.5.5
+plotly==7.3.0
+yfinance==1.9.0
+kiteconnect==5.2.2   # Zerodha Kite Connect (optional - only needed for real-time data)
+# Optional, better news sentiment (large download): pip install transformers torch  and set USE_FINBERT=1
