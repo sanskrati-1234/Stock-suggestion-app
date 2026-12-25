@@ -1,14 +1,29 @@
 import hmac
 import inspect
 import os
+import sys
 from dataclasses import asdict
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
+
+
+def _reload_changed_modules():
+    """Hosts such as Streamlit Cloud update files without restarting Python, which leaves old trader modules in memory."""
+    version = max(p.stat().st_mtime_ns for p in (Path(__file__).parent / "trader").glob("*.py"))
+    if getattr(sys, "_stocksense_version", None) != version:
+        for name in [m for m in list(sys.modules) if m == "trader" or m.startswith("trader.")]:
+            sys.modules.pop(name, None)
+        st.cache_data.clear()
+        sys._stocksense_version = version
+
+
+_reload_changed_modules()
 
 from trader import alerts, data as D, fno, fno_view, india as IN, kite_provider as KP, scan as SC, store
 from trader.backtest import BTConfig, IndiaCosts, run_backtest
