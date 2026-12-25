@@ -7,6 +7,7 @@ that tells you whether the signals have actually worked on each stock.
     pip install -r requirements.txt
     streamlit run app.py           # tick "Demo data" to explore offline
     python tests/test_engine.py    # 15 engine tests incl. no-look-ahead, sparse-signal & cooldown checks, intraday square-off
+    python tests/test_styles.py    # 6 tests for the separate intraday / swing / long-term / F&O signals
     python tests/test_kite.py      # 8 Zerodha-layer tests (fake Kite client, no network needed)
     python tests/test_fno.py       # 12 F&O tests (pricing maths, chain stats, strategies, fake-Kite chain fetch)
 
@@ -57,6 +58,18 @@ Kite history calls are throttled to ~3/second; a first Nifty-50 scan takes about
 GitHub Actions file included (`.github/workflows/daily_scan.yml`); uncomment its `schedule` line to run at 16:15 IST Mon–Fri. Add repo secrets
 `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` (create a bot with @BotFather).
 
+## Buy / Sell tab: one answer per trading style
+| Style | Candles | SELL means |
+|---|---|---|
+| Intraday | 15-minute, expires the same day | short trade, squared off by 3:15 PM |
+| Swing | daily | exit what you own |
+| Long term | weekly | exit what you own |
+| F&O | daily, and the option chain must not disagree (Kite) | bearish trade, e.g. a bear put spread |
+
+BUY / SELL = a new trade is valid now, EXIT = an earlier BUY just ended, HOLD = keep but don't add, WAIT = do nothing.
+Measured on 49 Nifty stocks to Dec 2026 (Balanced): BUYs did about as well as an ordinary day, daily SELLs were wrong more often than right,
+and intraday trades lost money after charges. Treat these as decision aids, not as a proven edge.
+
 ## Why you get a handful of signals, not one per candle
 Earlier versions could flip on every candle when the score hovered near a threshold. Now a BUY is a rare, confirmed **event**:
 1. **Score** at/above the threshold, **and**
@@ -67,7 +80,7 @@ Earlier versions could flip on every candle when the score hovered near a thresh
 
 It then **stays on until the score fades** (hysteresis: enter at 0.30, exit at 0.05), with a **5-bar cooldown** after exits, so it cannot flip-flop,
 and the backtester can no longer re-enter right after a stop-out. Near-misses go to a **Watchlist** that tells you exactly which check is missing.
-Strictness presets: *Aggressive* (2 checks may fail, 1-candle confirm), *Balanced* (1 may fail), *High-probability* (none may fail; default).
+Strictness presets: *Aggressive* (2 checks may fail, 1-candle confirm), *Balanced* (1 may fail; default), *High-probability* (none may fail).
 
 **What this does and doesn't mean.** On trending synthetic test data, tightening the filters raised the share of profitable signals
 (≈57% → ≈65%) while cutting time spent in a BUY state from ~35% to ~8% of days — fewer, better-filtered trades. That is a test on simulated data,

@@ -30,26 +30,27 @@ def zones_at(piv: pd.DataFrame, t: int, atr_t: float, lookback=300, tol_atr=0.6,
     """Zones using only pivots confirmed on or before bar t."""
     if piv.empty or not np.isfinite(atr_t) or atr_t <= 0:
         return []
-    p = piv[(piv["confirm"] <= t) & (piv["idx"] >= t - lookback)].sort_values("price")
-    if p.empty:
+    idx, price = piv["idx"].values, piv["price"].values
+    keep = np.flatnonzero((piv["confirm"].values <= t) & (idx >= t - lookback))
+    if not len(keep):
         return []
+    keep = keep[np.argsort(price[keep], kind="stable")]
+    pts = list(zip(price[keep].tolist(), idx[keep].tolist()))
     tol = tol_atr * atr_t
-    groups, cur = [], [p.iloc[0]]
-    for _, r in p.iloc[1:].iterrows():
-        if r["price"] - np.mean([x["price"] for x in cur]) <= tol:
-            cur.append(r)
+    groups, cur, total = [], [pts[0]], pts[0][0]
+    for q in pts[1:]:
+        if q[0] - total / len(cur) <= tol:              # close to this group's average price
+            cur.append(q); total += q[0]
         else:
             groups.append(cur)
-            cur = [r]
+            cur, total = [q], q[0]
     groups.append(cur)
-    zones = []
+    zones, pad = [], 0.1 * tol
     for g in groups:
         if len(g) < min_touches:
             continue
-        prices = [x["price"] for x in g]
-        pad = 0.1 * tol
-        zones.append(Zone(min(prices) - pad, max(prices) + pad, float(np.mean(prices)), len(g),
-                          int(max(x["idx"] for x in g))))
+        prices = [x[0] for x in g]
+        zones.append(Zone(prices[0] - pad, prices[-1] + pad, sum(prices) / len(prices), len(g), max(x[1] for x in g)))
     return zones
 
 

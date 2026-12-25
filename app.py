@@ -25,7 +25,7 @@ def _reload_changed_modules():
 
 _reload_changed_modules()
 
-from trader import alerts, data as D, fno, fno_view, india as IN, kite_provider as KP, scan as SC, store
+from trader import alerts, data as D, fno, fno_view, india as IN, kite_provider as KP, scan as SC, store, styles as ST
 from trader.backtest import BTConfig, IndiaCosts, run_backtest
 from trader.evidence import fold_backtests, monte_carlo, reliability_report, signal_evidence
 from trader.news import event_flags, fetch_news, news_sentiment
@@ -52,7 +52,7 @@ PRESETS = {
     "Intraday · 15 minutes": dict(interval="15m", period="60d", scan_period="60d", ppy=252 * 25, intraday=True, hz=16),
 }
 # (score threshold, quality checks allowed to fail, confirmation bars)
-STRICT = {"Aggressive (more signals)": (0.20, 2, 1), "Balanced": (0.30, 1, 2), "High-probability (recommended)": (0.30, 0, 2)}
+STRICT = {"Aggressive (more signals)": (0.20, 2, 1), "Balanced": (0.30, 1, 2), "High-probability (fewest signals)": (0.30, 0, 2)}
 
 def _secret(name):
     try:
@@ -139,7 +139,7 @@ with st.sidebar:
         names = IN.UNIVERSES[universe]
     preset_name = st.selectbox("Trading style", list(PRESETS))
     P = PRESETS[preset_name]
-    strict = st.radio("Signal strictness", list(STRICT), index=2,
+    strict = st.radio("Signal strictness", list(STRICT), index=1,
                       help="High-probability = a BUY needs EVERY quality check to pass, confirmed on 2 completed candles. Far fewer signals, each better filtered.")
     capital = st.number_input("My trading capital (₹)", 10_000, 100_000_000, 500_000, 10_000)
     risk = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25) / 100
@@ -321,7 +321,7 @@ for col, (n, v) in zip(st.columns(4), q.items()):
     if v: col.metric(n, f"{v[0]:,.2f}", f"{v[1]:+.2f}%", delta_color="inverse" if n == "India VIX" else "normal")
     else: col.metric(n, "—")
 
-tab_a, tab_s, tab_f, tab_b, tab_j, tab_g = st.tabs(["📊 Analyse", "🔎 Market scanner", "🧮 F&O", "🧪 Backtest & proof", "📒 Journal", "ℹ️ Guide"])
+tab_sig, tab_a, tab_s, tab_f, tab_b, tab_j, tab_g = st.tabs(["🎯 Buy / Sell", "📊 Analyse", "🔎 Market scanner", "🧮 F&O", "🧪 Backtest & proof", "📒 Journal", "ℹ️ Guide"])
 
 
 # ---------------- F&O data wrappers (Kite live, or synthetic demo) ----------------
@@ -427,6 +427,111 @@ def live_panel(sym, signal_close, atr, vclass):
     if vclass == "buy" and moved > 0.5:
         st.warning(f"Price has already run {moved:.1f} ATR above the signal candle. Chasing worsens your reward:risk — "
                    f"consider waiting for a pullback toward {IN.fmt_inr(IN.tick(signal_close))}.")
+
+
+# ============================== BUY / SELL BY TRADING STYLE ==============================
+ACTION_LOOK = {"BUY": ("buy", "green"), "SELL": ("sell", "red"), "EXIT": ("sell", "red"), "HOLD": ("hold", "amber")}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def style_chain_view(name, src, demo):
+    """Bias and strategy ideas from the option chain nearest to expiry (skips an expiry due today or tomorrow)."""
+    if name not in fno_names(src, demo): return None
+    exps = fno_expiries(name, src, demo)
+    if not exps: return None
+    exp = next((e for e in exps if (e - datetime.now(IN.IST).date()).days >= 2), exps[-1])
+    ch, meta, fut = fno_chain(name, exp, 20, src, demo)
+    fv = fno.futures_view(fut["ltp"], fut["prev_close"], fut["oi"], fut.get("prev_oi", np.nan), meta["spot"], meta["days"]) if fut else None
+    return {**fno.derivatives_view(fno.chain_stats(ch, meta), meta, fv), "expiry": exp}
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def style_signal(name, key, demo, complete_only, cfg_key, src, use_chain):
+    stl = ST.STYLES[key]
+    c = ST.config_for(stl, SignalConfig(**dict(cfg_key)))
+    df = analyze(ST.symbol(name), stl.interval, stl.period, demo, complete_only, tuple(sorted(asdict(c).items())), src)
+    view = None
+    if use_chain:
+        try: view = style_chain_view(name, src, demo)
+        except Exception: view = None
+    d = ST.decide(df, key, c, chain_view=view)
+    return d, {s: {k: v for k, v in ST.evidence(df, key, s).items() if k != "rets"} for s in (1, -1)}, view
+
+
+@st.cache_data(ttl=600, show_spinner="Checking every stock…")
+def style_scan(names_, key, demo, complete_only, cfg_key, src, _loader=None):
+    return ST.scan(names_, key, SignalConfig(**dict(cfg_key)), demo, complete_only, loader=_loader)
+
+
+def style_card(name, key):
+    stl = ST.STYLES[key]
+    title = f"{ST.ICONS[key]} {stl.label}"
+    use_chain = key == "fno" and (kite_ok or demo)
+    try:
+        d, ev, view = style_signal(name, key, demo, complete_only, CFG_KEY, SRC, use_chain)
+    except Exception as e:
+        st.markdown(f'<div class="hero"><div class="left"><div class="sym">{title}</div></div></div>', unsafe_allow_html=True)
+        st.caption(f"Could not load this signal: {e}"); return
+    look, tone = ACTION_LOOK.get(d["action"], ("", ""))
+    lines = [d["why"]]
+    if d["note"]: lines.append(f"<b>{d['note']}</b>")
+    if d["stop"] == d["stop"]:
+        verb = "Buy" if d["side"] == 1 else "Sell"
+        lines.append(f"{verb} near <b>{IN.fmt_inr(IN.tick(d['price']))}</b> · stop-loss <b>{IN.fmt_inr(d['stop'])}</b> · target <b>{IN.fmt_inr(d['target'])}</b>")
+        if key == "fno":
+            idea = fno.suggest("Bullish" if d["side"] == 1 else "Bearish", None, 7)[0][0]
+            lines.append(f"Levels are for the stock or index price, not the option premium. Limited-loss idea: <b>{idea}</b> (build it in the F&O tab).")
+    st.markdown(f'<div class="hero {look}"><div class="left"><div class="sym">{title}</div><div class="verdict">{d["action"]}</div>'
+                f'<div class="sub">{stl.candle} candles · hold {stl.hold_txt}</div></div>'
+                f'<div class="right">{"<br>".join(lines)}</div></div>', unsafe_allow_html=True)
+    chips = [chip(f"score {d['score']:+.2f}", tone)]
+    if d["age"] is not None: chips.append(chip(f"last change {d['age']} candle(s) ago"))
+    side = d["side"] or 1
+    e = ev[side]
+    word = "BUYs" if side == 1 else "SELLs"
+    chips.append(chip(f"{e['n']} past {word}: {e['hit']:.0f}% right after {stl.horizon_txt}, average {e['avg']:+.2f}%",
+                      "green" if e["n"] >= 10 and e["hit"] >= 55 and e["avg"] > max(e["base"], 0) else "amber")
+                 if e["n"] else chip(f"No past {word} on this stock to judge by", "amber"))
+    if key == "fno" and not use_chain: chips.append(chip("Price chart only: connect Kite for option data", "amber"))
+    st.markdown("".join(chips), unsafe_allow_html=True)
+
+
+def render_styles():
+    st.caption("One stock, four separate answers. BUY or SELL appears only when a new trade is valid now. "
+               "Fewer or more signals: change *Signal strictness* in the sidebar.")
+    pick = st.selectbox("Stock or index", list(names) + [n for n in ST.INDEX_SYMBOLS if n not in names], key="style_pick")
+    left, right = st.columns(2)
+    for i, key in enumerate(ST.STYLES):
+        with (left if i % 2 == 0 else right): style_card(pick, key)
+    st.warning("**Use SELL signals with care.** Tested on 49 Nifty stocks (data to Dec 2026, Balanced setting): after a daily SELL, prices "
+               "were *higher* more often than lower, so short trades lost money on average. Intraday trades in both directions lost money after charges. "
+               "BUY signals did about as well as buying on any ordinary day. Paper-trade first and always use the stop-loss.")
+    st.caption("The past results on each card are for this stock and before charges.")
+
+    st.markdown("#### Find BUY and SELL signals across your list")
+    c1, c2 = st.columns([2, 1])
+    labels = {f"{ST.ICONS[k]} {v.label}": k for k, v in ST.STYLES.items()}
+    key = labels[c1.radio("Trading style", list(labels), horizontal=True, key="style_scan_pick")]
+    if c2.button(f"Check {len(names)} stocks", type="primary"):
+        st.session_state["style_scan"] = (key, style_scan(tuple(names), key, demo, complete_only, CFG_KEY, SRC,
+                                                          _loader=KP.loader_with_fallback if kite_ok else None))
+    skey, rows = st.session_state.get("style_scan", (None, None))
+    if skey != key: st.caption("Press the button to check every stock for this style."); return
+    ok = [r for r in rows if r["action"] != "NO DATA"]
+    counts = {a: sum(r["action"] == a for r in ok) for a in ("BUY", "SELL", "EXIT", "HOLD", "WAIT")}
+    st.markdown("".join(chip(f"{a}: {n}", ACTION_LOOK.get(a, ("", ""))[1]) for a, n in counts.items()), unsafe_allow_html=True)
+    note = next((r["note"] for r in ok if r["note"]), "")
+    if note: st.warning(note)
+    live = [r for r in ok if r["action"] in ("BUY", "SELL", "EXIT")]
+    if not live: st.info("No new BUY or SELL for this style right now. That is normal; waiting is also a position.")
+    else:
+        live.sort(key=lambda r: (["BUY", "SELL", "EXIT"].index(r["action"]), -abs(r["score"])))
+        blank = lambda x: round(x, 2) if x == x else None
+        show_df(pd.DataFrame([{"Stock": r["name"], "Signal": r["action"], "Price ₹": round(r["price"], 2), "Stop-loss ₹": blank(r["stop"]),
+                               "Target ₹": blank(r["target"]), "Score": round(r["score"], 2), "Started (candles ago)": r["age"]} for r in live]))
+    if skey == "fno": st.caption("This list uses the price chart only. Not every stock has F&O contracts, so check in your broker's app first.")
+    bad = [r["name"] for r in rows if r["action"] == "NO DATA"]
+    if bad: st.caption("Skipped (no data): " + ", ".join(bad))
 
 
 # ============================== ANALYSE ==============================
@@ -561,6 +666,7 @@ def render_analyse():
             st.markdown(f"{ico} [{it['title']}]({it['url']}) — {it.get('source', '')}")
 
 
+with tab_sig: render_styles()
 with tab_a: render_analyse()
 
 
@@ -724,6 +830,12 @@ with tab_j: render_journal()
 with tab_g:
     st.markdown("""
 ### How to read StockSense (in plain words)
+**Buy / Sell tab** — a separate answer for each kind of trading, because the same stock can be a BUY for the long term and a SELL for today:
+- **Intraday** uses 15-minute candles and expires the same day. **Swing** uses daily candles. **Long term** uses weekly candles.
+- **F&O** uses daily candles, and with Kite connected the option chain must not disagree.
+- **BUY / SELL**: a new trade is valid now. **EXIT**: an earlier BUY just ended. **HOLD**: keep it if you own it, don't buy now. **WAIT**: do nothing.
+- For Swing and Long term, SELL means *sell what you own*. Delivery shares can't be short-sold in India.
+
 **Verdict** — BUY / HOLD / AVOID comes from one score between −100 and +100 that blends seven things: the stock's own trend,
 the bigger-picture (weekly) trend, momentum (RSI/ADX), volume, candlestick patterns, support/resistance zones, and how it is
 performing against the **Nifty 50**. Fresh news can nudge the score.
