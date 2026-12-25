@@ -14,8 +14,8 @@ from trader import alerts, data as D, fno, fno_view, india as IN, kite_provider 
 from trader.backtest import BTConfig, IndiaCosts, run_backtest
 from trader.evidence import fold_backtests, monte_carlo, reliability_report, signal_evidence
 from trader.news import event_flags, fetch_news, news_sentiment
-from trader.signals import (HUMAN, SignalConfig, build_signals, combine_with_news, explain, final_verdict,
-                            plain_summary, verdict_class)
+from trader.signals import (HUMAN, SignalConfig, build_signals, combine_with_news, explain, gate_report,
+                            plain_summary, verdict_class, verdict_row)
 from trader.ui import CSS, checklist, chip, hero_html, range_bar
 
 st.set_page_config(page_title="StockSense India", page_icon="🇮🇳", layout="wide")
@@ -26,7 +26,7 @@ def _stretch(fn):
     return {"use_container_width": True} if "use_container_width" in inspect.signature(fn).parameters else {"width": "stretch"}
 
 
-def show_fig(fig): st.plotly_chart(fig, **_stretch(st.plotly_chart))
+def show_fig(fig, **kw): st.plotly_chart(fig, **_stretch(st.plotly_chart), **kw)
 def show_df(df, **kw): st.dataframe(df, hide_index=True, **_stretch(st.dataframe), **kw)
 
 
@@ -36,7 +36,8 @@ PRESETS = {
     "Intraday · 1 hour": dict(interval="1h", period="1y", scan_period="1y", ppy=252 * 7, intraday=True, hz=8),
     "Intraday · 15 minutes": dict(interval="15m", period="60d", scan_period="60d", ppy=252 * 25, intraday=True, hz=16),
 }
-STRICT = {"Aggressive (more signals)": 0.20, "Balanced": 0.30, "Conservative (fewer, stronger)": 0.42}
+# (score threshold, quality checks allowed to fail, confirmation bars)
+STRICT = {"Aggressive (more signals)": (0.20, 2, 1), "Balanced": (0.30, 1, 2), "High-probability (recommended)": (0.30, 0, 2)}
 
 def _secret(name):
     try:
@@ -123,7 +124,8 @@ with st.sidebar:
         names = IN.UNIVERSES[universe]
     preset_name = st.selectbox("Trading style", list(PRESETS))
     P = PRESETS[preset_name]
-    strict = st.radio("Signal strictness", list(STRICT), index=1)
+    strict = st.radio("Signal strictness", list(STRICT), index=2,
+                      help="High-probability = a BUY needs EVERY quality check to pass, confirmed on 2 completed candles. Far fewer signals, each better filtered.")
     capital = st.number_input("My trading capital (₹)", 10_000, 100_000_000, 500_000, 10_000)
     risk = st.slider("Risk per trade (% of capital)", 0.25, 3.0, 1.0, 0.25) / 100
     pro = st.toggle("Pro view (all controls)", False)
@@ -168,8 +170,10 @@ with st.sidebar:
     log_news_on = st.checkbox("Save headlines to my journal", False)
     log_fno_on = st.checkbox("Record F&O snapshots (builds IV-rank history)", True)
 
-th = STRICT[strict]
+th, miss_ok, confirm = STRICT[strict]
+if P["interval"] == "1wk": confirm = 1
 cfg = SignalConfig(**{**asdict(W), "buy_th": th, "sell_th": -th, "market_filter": mkt_filter,
+                      "max_missing": miss_ok, "confirm_bars": confirm,
                       "pivot_n": pivot_n, "zone_tol_atr": tol, "zone_min_touches": touches})
 CFG_KEY = tuple(sorted(asdict(cfg).items()))
 bt_cfg = BTConfig(capital=capital, risk_pct=risk, sl_atr=sl, tp_atr=tp, trail_atr=trail, allow_short=shorts,
@@ -259,9 +263,7 @@ def make_chart(df, trades=None, n_bars=260, n_zones=6, compact=False):
         fig.add_hrect(y0=z.low, y1=z.high, line_width=0, row=1, col=1,
                       fillcolor="rgba(0,208,156,.16)" if z.kind == "support" else "rgba(255,82,82,.16)")
     if trades is None or len(trades) == 0:
-        prev = df["signal"].shift().fillna(0)
-        b = d[(d.signal == 1) & (prev.loc[d.index] != 1)]
-        s = d[(d.signal == -1) & (prev.loc[d.index] != -1)]
+        b, s = d[d.signal == 1], d[d.signal == -1]            # one marker per real signal event
         fig.add_trace(go.Scatter(x=b.index, y=b.Low * 0.99, mode="markers", name="Buy",
                                  marker=dict(symbol="triangle-up", size=11, color="#00d09c")), 1, 1)
         fig.add_trace(go.Scatter(x=s.index, y=s.High * 1.01, mode="markers", name="Avoid/Exit",
@@ -355,7 +357,7 @@ def fno_tech(name):
     try:
         df = analyze(sym, "1d", "5y", demo, complete_only, CFG_KEY, SRC)
         sc = float(df.score.iloc[-1])
-        return {"verdict": final_verdict(sc, cfg, bool(df.mkt_ok.iloc[-1]), True), "conf": explain(df, cfg)["confidence"], "score": sc}
+        return {"verdict": verdict_row(df.iloc[-1], cfg, True), "conf": explain(df, cfg)["confidence"], "score": sc}
     except Exception:
         return None
 
@@ -428,7 +430,7 @@ def render_analyse():
     if items and log_news_on: store.log_news(sym, items)
     tech = float(df.score.iloc[-1])
     final = combine_with_news(tech, ns, cfg, df.attrs["wsum"]) if items else tech
-    verdict = final_verdict(final, cfg, bool(r.mkt_ok), long_only)
+    verdict = verdict_row(r, cfg, long_only, ns if items else 0.0)
     vclass = verdict_class(verdict)
     ex = explain(df, cfg)
     if items: ex["contrib"]["news"] = cfg.w_news * ns / (df.attrs["wsum"] + cfg.w_news)
@@ -436,6 +438,8 @@ def render_analyse():
     res_txt = (f"Nearest resistance: {IN.fmt_inr(res)}. " if res == res else "") + \
               (f"Nearest support: {IN.fmt_inr(sup)}." if sup == sup else "")
     summary = plain_summary(IN.short(sym), verdict, ex, res_txt=res_txt)
+    gates = gate_report(df)
+    age = int(r.age) if r.age == r.age else None
     prev = df.Close.iloc[-2]
     st.markdown(hero_html(IN.short(sym), info.get("name") or "", IN.fmt_inr(r.Close), (r.Close / prev - 1) * 100,
                           verdict, vclass, f"Confidence: <b>{ex['confidence']}</b> · {ex['agree']} of {ex['total']} factors agree · "
@@ -453,6 +457,8 @@ def render_analyse():
     if info.get("mcap"): chips.append(chip("Mkt cap " + IN.fmt_cr(info["mcap"])))
     if info.get("pe"): chips.append(chip(f"P/E {info['pe']:.1f}"))
     chips += [chip("📰 " + f, "amber") for f in flags]
+    if vclass == "buy" and age is not None:
+        chips.append(chip(f"Signal {age} bar(s) old — fresh" if age <= 2 else f"Signal {age} bars old — late, prefer a pullback", "green" if age <= 2 else "amber"))
     st.markdown("".join(chips), unsafe_allow_html=True)
     if kite_ok and not sym.startswith("^"):
         runner = st.fragment(run_every=5 if is_open else None)(live_panel) if hasattr(st, "fragment") else live_panel
@@ -492,6 +498,9 @@ def render_analyse():
         b = st.columns(4)
         b[0].metric("Quantity", f"{qty:,} shares"); b[1].metric("Money used", IN.fmt_inr(qty * entry, 0))
         b[2].metric("Max loss if stopped", IN.fmt_inr(qty * rps, 0)); b[3].metric("Est. charges (round trip)", IN.fmt_inr(cost, 0))
+        if age is not None and age > 3:
+            st.warning(f"This signal is {age} bars old, so the best entry has passed. Consider waiting for a pullback toward the "
+                       f"20-EMA ({IN.fmt_inr(IN.tick(r.ema20))}) instead of buying now.")
         if res == res and res < tgt:
             st.warning(f"Resistance near {IN.fmt_inr(res)} sits before your target — consider booking part profits there.")
         st.caption("Quantity is sized so that hitting the stop loses only your chosen risk % of capital. Place the stop-loss order with your buy.")
@@ -508,8 +517,19 @@ def render_analyse():
     e[1].metric(f"Profitable after {P['hz']} bars", f"{ev['buy']['hit_pct']:.0f}%")
     e[2].metric("Average move after BUY", f"{ev['buy']['avg_pct']:+.1f}%")
     e[3].metric("Edge vs a random day", f"{ev['buy']['edge_pct']:+.1f}%")
+    b_ = ev["buy"]
+    st.markdown(chip("✅ Proven on this stock (10+ signals, 55%+ hit-rate, positive edge)", "green") if b_["proven"] else
+                chip(f"⚠ Not proven on this stock yet ({b_['n']} signals so far) — treat BUYs here with extra caution", "amber"),
+                unsafe_allow_html=True)
     st.caption("Measured on this stock's own history using only information available at the time. "
-               "A positive edge with 15+ signals is encouraging; a low sample or negative edge means: don't trust it here.")
+               "No setup wins every time — the hit-rate above is the honest number, not a promise.")
+    with st.expander(f"✔ High-probability checklist — {sum(g['status'] == 'pass' for g in gates)} of {len(gates)} checks pass",
+                     expanded=vclass != "sell"):
+        st.markdown(checklist(gates), unsafe_allow_html=True)
+        st.caption("A BUY appears only when the score is high AND every check passes AND this holds on "
+                   f"{cfg.confirm_bars} completed candles in a row. It then stays active until the score fades, so you see a handful "
+                   "of signals per year, not one per candle." if cfg.max_missing == 0 else
+                   f"Current mode allows {cfg.max_missing} failed check(s) — switch to *High-probability* in the sidebar for the strictest filter.")
 
     with st.expander("Why this verdict (details)", expanded=pro):
         for n_ in ex["notes"]: st.write("• " + n_)
@@ -554,6 +574,7 @@ def render_scanner():
                     if qd["change_pct"] == qd["change_pct"]: r["day_pct"] = qd["change_pct"]
         except Exception as e:
             st.caption(f"Live prices unavailable: {e}")
+    watch = [r for r in view if r["verdict"].startswith("WATCH") or r["verdict"].startswith("WAIT")][:6]
     buys = [r for r in view if verdict_class(r["verdict"]) == "buy"][:5]
     avoid = [r for r in view if verdict_class(r["verdict"]) == "sell"][-5:][::-1]
     a, b = st.columns(2)
@@ -573,6 +594,11 @@ def render_scanner():
                         f'{chip(r["verdict"], "red")}{chip("score %+.2f" % r["score"])}{chip(r["confidence"] + " confidence")}</div>',
                         unsafe_allow_html=True)
         if not avoid: st.info("Nothing flagged as weak.")
+    if watch:
+        st.markdown("##### 👀 Watchlist — close, but not high-probability yet")
+        for r in watch:
+            st.markdown(f'<div class="card"><b>{IN.short(r["symbol"])}</b> · {IN.fmt_inr(r["price"])} {chip(r["verdict"], "amber")}'
+                        f'<div class="sub">Missing: {r.get("watch_why") or "confirmation"}</div></div>', unsafe_allow_html=True)
     tbl = pd.DataFrame([{"Stock": IN.short(r["symbol"]), "Verdict": r["verdict"], "Score": r["score"], "Confidence": r["confidence"],
                          ("Live ₹" if kite_ok else "Price ₹"): round(r["price"], 2), "Day %": round(r["day_pct"], 2), "RSI": round(r["rsi"]),
                          "vs Nifty % (60 bars)": round(r["vs_nifty_pct"], 1) if r["vs_nifty_pct"] == r["vs_nifty_pct"] else None,
@@ -640,8 +666,8 @@ def render_backtest():
             f.add_trace(go.Scatter(x=v["bh"].index, y=v["bh"], name="Buy & hold", line=dict(color="#8b98a5", dash="dot")))
             f.update_layout(template="plotly_dark", paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=300,
                             margin=dict(l=6, r=6, t=8, b=6))
-            show_fig(f)
-            show_fig(make_chart(v["df"], v["tr"], compact=compact))
+            show_fig(f, key=f"bt_equity_{k}")
+            show_fig(make_chart(v["df"], v["tr"], compact=compact), key=f"bt_chart_{k}")
             if len(v["folds"]):
                 st.markdown("**Same rules across different periods**"); show_df(v["folds"].round(1))
             if v["mc"]:
@@ -688,6 +714,12 @@ the bigger-picture (weekly) trend, momentum (RSI/ADX), volume, candlestick patte
 performing against the **Nifty 50**. Fresh news can nudge the score.
 
 **Confidence** — how many of those factors agree. *High* = most point the same way; *Low* = mixed signals.
+
+**Why you see so few signals (on purpose)** — a BUY needs (1) a high score, (2) *every* quality check to pass — uptrend, trend strength,
+not overextended, room before resistance, bigger-picture trend, beating the Nifty, healthy volume, Nifty itself in an uptrend — and
+(3) the same on two completed candles in a row. Once given, it stays on until the score clearly fades (no flip-flopping), and there is a
+cooldown after exits. Stocks that are *close* appear on the **Watchlist** with what is still missing. The *High-probability* setting is the
+strictest; no setting can promise wins, so always read the stock's own measured hit-rate.
 
 **Support / resistance zones** — price areas where the stock repeatedly turned. Green = support (floor), red = resistance (ceiling).
 A breakout on heavy volume through a zone is treated as a stronger signal.

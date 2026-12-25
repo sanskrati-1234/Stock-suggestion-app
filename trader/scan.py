@@ -3,7 +3,7 @@ import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from . import data as D, india as IN
 from .news import fetch_news, news_sentiment
-from .signals import SignalConfig, build_signals, combine_with_news, explain, final_verdict
+from .signals import SignalConfig, build_signals, combine_with_news, explain, verdict_row
 
 
 def scan(symbols, cfg: SignalConfig, interval="1d", period="2y", demo=False, complete_only=True,
@@ -33,7 +33,8 @@ def scan(symbols, cfg: SignalConfig, interval="1d", period="2y", demo=False, com
         if its: score = combine_with_news(tech, ns, cfg, res.attrs["wsum"])
         ex_ = explain(res, cfg)
         prev = res["Close"].iloc[-2] if len(res) > 1 else r.Close
-        rows.append({"symbol": s, "verdict": final_verdict(score, cfg, bool(r.mkt_ok), long_only), "score": round(score, 3),
+        rows.append({"symbol": s, "verdict": verdict_row(r, cfg, long_only, ns if its else 0.0), "score": round(score, 3),
+                     "watch_why": "; ".join(ex_["fails"][:2]), "age": float(r.age) if r.age == r.age else np.nan,
                      "confidence": ex_["confidence"], "price": float(r.Close), "day_pct": float((r.Close / prev - 1) * 100),
                      "rsi": float(r.rsi), "vs_nifty_pct": float(r.rs_diff) if r.rs_diff == r.rs_diff else np.nan,
                      "vol_x": float(r.vol_ratio) if r.vol_ratio == r.vol_ratio else np.nan,

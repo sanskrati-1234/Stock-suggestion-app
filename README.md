@@ -6,7 +6,7 @@ that tells you whether the signals have actually worked on each stock.
 ## Run
     pip install -r requirements.txt
     streamlit run app.py           # tick "Demo data" to explore offline
-    python tests/test_engine.py    # 9 engine tests incl. no-look-ahead + intraday square-off
+    python tests/test_engine.py    # 15 engine tests incl. no-look-ahead, sparse-signal & cooldown checks, intraday square-off
     python tests/test_kite.py      # 8 Zerodha-layer tests (fake Kite client, no network needed)
     python tests/test_fno.py       # 12 F&O tests (pricing maths, chain stats, strategies, fake-Kite chain fetch)
 
@@ -56,6 +56,23 @@ Kite history calls are throttled to ~3/second; a first Nifty-50 scan takes about
 `KITE_ACCESS_TOKEN` via `scripts/kite_login.py` — Kite tokens can't be refreshed unattended).
 GitHub Actions file included (`.github/workflows/daily_scan.yml`); uncomment its `schedule` line to run at 16:15 IST Mon–Fri. Add repo secrets
 `TELEGRAM_TOKEN` and `TELEGRAM_CHAT_ID` (create a bot with @BotFather).
+
+## Why you get a handful of signals, not one per candle
+Earlier versions could flip on every candle when the score hovered near a threshold. Now a BUY is a rare, confirmed **event**:
+1. **Score** at/above the threshold, **and**
+2. **Every quality check passes** (High-probability mode): uptrend (price > 50-EMA > 200-EMA), trend strength (ADX ≥ 20), not overextended
+   (≤ 2.5 ATR above the 20-EMA, RSI ≤ 75), room before resistance (≥ 1.5 ATR), most factors agree (≥ 60%), higher-timeframe trend not down,
+   beating the Nifty, 3-bar volume ≥ 0.9× average, and the Nifty itself above its 200-EMA, **and**
+3. the above holds on **2 completed candles in a row**.
+
+It then **stays on until the score fades** (hysteresis: enter at 0.30, exit at 0.05), with a **5-bar cooldown** after exits, so it cannot flip-flop,
+and the backtester can no longer re-enter right after a stop-out. Near-misses go to a **Watchlist** that tells you exactly which check is missing.
+Strictness presets: *Aggressive* (2 checks may fail, 1-candle confirm), *Balanced* (1 may fail), *High-probability* (none may fail; default).
+
+**What this does and doesn't mean.** On trending synthetic test data, tightening the filters raised the share of profitable signals
+(≈57% → ≈65%) while cutting time spent in a BUY state from ~35% to ~8% of days — fewer, better-filtered trades. That is a test on simulated data,
+not a promise on real markets: no setting can guarantee wins. The app therefore shows each stock's **own measured hit-rate** and a
+"Proven / Not proven on this stock" badge — trust that number, not the label.
 
 ## What makes the signals more trustworthy
 | Safeguard | Why it matters |

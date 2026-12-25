@@ -74,10 +74,10 @@ def quality_report(df: pd.DataFrame, interval="1d", is_index=False, unadjusted=F
 
 
 # ---------------- synthetic data (demo / tests) ----------------
-def synthetic(n=1000, seed=7, start_price=1000.0, freq="B", index=None) -> pd.DataFrame:
+def synthetic(n=1000, seed=7, start_price=1000.0, freq="B", index=None, drift_sd=0.0012) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     n = len(index) if index is not None else n
-    drift = np.repeat(rng.normal(0.0004, 0.0012, n // 100 + 1), 100)[:n]
+    drift = np.repeat(rng.normal(0.0004, drift_sd, n // 100 + 1), 100)[:n]
     ret = drift + rng.normal(0, 0.014, n)
     close = start_price * np.exp(np.cumsum(ret))
     open_ = np.r_[close[0], close[:-1]] * (1 + rng.normal(0, 0.002, n))

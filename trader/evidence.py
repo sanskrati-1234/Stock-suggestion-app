@@ -10,12 +10,13 @@ def signal_evidence(df: pd.DataFrame, horizon: int = 10) -> dict:
     base = float(fwd.mean())
     out = {"horizon": horizon, "baseline_pct": base * 100}
     for name, s in (("buy", 1), ("sell", -1)):
-        ev = (df["signal"] == s) & (df["signal"].shift() != s)
+        ev = df["signal"] == s            # signals are already one-per-event
         f = fwd[ev].dropna()
         hit = (f > 0).mean() if s == 1 else (f < 0).mean()
         out[name] = {"n": int(len(f)), "hit_pct": float(hit * 100) if len(f) else 0.0,
                      "avg_pct": float(f.mean() * 100) if len(f) else 0.0,
                      "edge_pct": float((f.mean() - base) * 100 * s) if len(f) else 0.0}
+        out[name]["proven"] = bool(out[name]["n"] >= 10 and out[name]["hit_pct"] >= 55 and out[name]["edge_pct"] > 0)
     return out
 
 

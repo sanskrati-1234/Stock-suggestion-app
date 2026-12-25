@@ -50,6 +50,10 @@ class BTConfig:
 def run_backtest(df: pd.DataFrame, cfg: BTConfig = BTConfig()):
     o, h, l, c = (df[k].values for k in ("Open", "High", "Low", "Close"))
     sig, atr = df["signal"].values, df["atr"].values
+    exit_short = df["exit_short"].values if "exit_short" in df else np.zeros(len(df), bool)
+    # signal -1 also marks "exit long"; only a confirmed weak state (-1) may open a short
+    can_short = (df["state"].values == -1) if "state" in df else np.ones(len(df), bool)
+    can_short = can_short & cfg.allow_short
     n, slip = len(df), cfg.costs.slippage_bps / 1e4
     is_last = np.r_[df.index.date[1:] != df.index.date[:-1], True] if cfg.intraday else np.zeros(n, bool)
     equity, pos, trades = cfg.capital, None, []
@@ -104,10 +108,12 @@ def run_backtest(df: pd.DataFrame, cfg: BTConfig = BTConfig()):
         if is_last[i]:
             continue
         if pos:
-            if cfg.exit_on_opposite and s == -pos["dir"]:
+            if pos["dir"] == -1 and exit_short[i]:            # state machine says the weakness is over -> cover
                 exit_next = True
-                if s == 1 or cfg.allow_short: pending, pending_atr = s, atr[i]
-        elif s == 1 or (s == -1 and cfg.allow_short):
+            elif cfg.exit_on_opposite and s == -pos["dir"]:
+                exit_next = True
+                if s == 1 or can_short[i]: pending, pending_atr = s, atr[i]
+        elif s == 1 or (s == -1 and can_short[i]):
             pending, pending_atr = s, atr[i]
     if pos:
         close_pos(n - 1, c[-1], "end")
